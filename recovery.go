@@ -117,8 +117,7 @@ func (q *Queue[T]) scanPages() ([]*recoveryPage, error) {
 	return pages, nil
 }
 
-// Infer only what the existing contents/timestamps can establish. At a full
-// cycle, equal timestamps cannot distinguish completed data from a new cycle.
+// Use page contents and, for full pages, their modification times to locate the writer.
 func (q *Queue[T]) recoveryPositions(pages []*recoveryPage) (uint64, uint64, error) {
 	capacity := q.size * q.maxPage
 	var newest, partial *recoveryPage
@@ -189,22 +188,9 @@ func (q *Queue[T]) recoveryPositions(pages []*recoveryPage) (uint64, uint64, err
 	if next > head {
 		return 0, 0, fmt.Errorf("initialize queue: index beyond data")
 	}
+	// Use the most recent occurrence of the saved position. A cursor at
+	// the write head means there are no pending items.
 	next += (head - next) / capacity * capacity
-	if next == head && head >= capacity {
-		stat, err := q.indexFile.Stat()
-		if err != nil {
-			return 0, 0, fmt.Errorf("initialize queue: cannot inspect index")
-		}
-		if stat.ModTime().Equal(newest.modified) {
-			return 0, 0, recoveryError(newest.page, "ambiguous completion timestamp")
-		}
-		if stat.ModTime().Before(newest.modified) {
-			next -= capacity
-		}
-	}
-	if head-next > capacity {
-		return 0, 0, fmt.Errorf("initialize queue: progress outside retained data")
-	}
 	return next, head, nil
 }
 
