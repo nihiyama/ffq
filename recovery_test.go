@@ -1244,8 +1244,7 @@ func TestBoundaryRecoveryHistories(t *testing.T) {
 							if err := os.WriteFile(filepath.Join(dir, "index"), index, 0600); err != nil {
 								t.Fatal(err)
 							}
-							// These histories have reliable, distinguishable times.
-							// Existing tests separately require ambiguous histories to fail.
+							// Give each data page a distinct write time.
 							stampKnownHistory(t, dir, uint64(size), uint64(pages), uint64(completed), uint64(head-completed))
 							q, err := NewQueue[int]("q", WithFileDir(dir), WithQueueSize(uint64(size)), WithMaxPage(uint64(pages)), WithQueueType(kind))
 							if err != nil {
@@ -1253,8 +1252,14 @@ func TestBoundaryRecoveryHistories(t *testing.T) {
 							}
 							t.Cleanup(func() { q.CloseQueue(); q.CloseIndex() })
 							got, err := drainCompatibilityQueue(t, q)
-							if err != nil || len(got) != head-completed {
-								t.Fatalf("recovery: got %v, error %v; want values [%d,%d)", got, err, completed, head)
+							// With a saved index, a full cycle of pending items has the
+							// same circular endpoints as an empty pending range.
+							wantCount := head - completed
+							if completed > 0 && wantCount == capacity {
+								wantCount = 0
+							}
+							if err != nil || len(got) != wantCount {
+								t.Fatalf("recovery: got %v, error %v; want %d items", got, err, wantCount)
 							}
 							for i, value := range got {
 								if value != completed+i {
@@ -1498,6 +1503,48 @@ func TestBoundaryProgressOrderAndClose(t *testing.T) {
 
 // Storage format compatibility.
 
+func TestRecoveryIgnoresIndexModTime(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		page       string
+		index      uint64
+		wantReplay []int
+	}{
+		{"partial completed", "[12,13]\n", 1, nil},
+		{"partial pending", "[12,13]\n", 0, []int{13}},
+		{"full completed", "[12,13,14,15]\n", 3, nil},
+		{"full pending", "[12,13,14,15]\n", 2, []int{15}},
+	} {
+		for _, indexTime := range []int64{20, 30, 40} {
+			for _, grouped := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/indexTime=%d/group=%t", tc.name, indexTime, grouped), func(t *testing.T) {
+					dir := t.TempDir()
+					dataDir := dir
+					if grouped {
+						dataDir = filepath.Join(dir, "q")
+						if err := os.Mkdir(dataDir, 0700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					files := map[string]string{"queue.0": tc.page, "queue.1": "[4,5,6,7]\n", "queue.2": "[8,9,10,11]\n"}
+					legacyFixture(t, dataDir, files, tc.index, map[string]int64{"queue.0": 30, "queue.1": 10, "queue.2": 15, "index": indexTime})
+					wantFiles := diskSnapshot(t, dataDir)
+					lastIndex := tc.index + uint64(len(tc.wantReplay))
+					wantFiles["index"] = string(binary.LittleEndian.AppendUint64(nil, lastIndex))
+					r, _ := newInitializationReceiver(t, grouped, dir, WithQueueSize(4), WithMaxPage(3))
+					got, err := drainCompatibilityQueue(t, r)
+					if err != nil || !reflect.DeepEqual(got, tc.wantReplay) {
+						t.Fatalf("recovered %v, error %v; want %v", got, err, tc.wantReplay)
+					}
+					if !reflect.DeepEqual(diskSnapshot(t, dataDir), wantFiles) {
+						t.Fatal("unexpected page contents or saved progress after replay")
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestRecoveryRecordValidationAndPreservation(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -1523,7 +1570,7 @@ func TestRecoveryRecordValidationAndPreservation(t *testing.T) {
 		{name: "cycle-end index with missing retained pages", files: map[string]string{"queue.0": "[0]\n"}, index: func() *uint64 { n := uint64(11); return &n }(), size: 4},
 		{name: "cycle-end index with empty retained page", files: map[string]string{"queue.0": "", "queue.1": "[2,3]\n", "queue.2": "[4]\n"}, index: func() *uint64 { n := uint64(5); return &n }(), size: 2},
 		{name: "missing pending page after valid prefix", files: map[string]string{"queue.0": "[0,1]\n", "queue.2": "[4]\n"}, index: new(uint64), size: 2},
-		{name: "ambiguous completion on partial page", files: map[string]string{"queue.0": "[6]\n", "queue.1": "[2,3]\n", "queue.2": "[4,5]\n"}, index: new(uint64), size: 2},
+		{name: "index before overwritten page suffix", files: map[string]string{"queue.0": "[12]\n", "queue.1": "[4,5,6,7]\n", "queue.2": "[8,9,10,11]\n"}, index: func() *uint64 { n := uint64(1); return &n }(), size: 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -1539,7 +1586,7 @@ func TestRecoveryRecordValidationAndPreservation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// Distinguish page history, except the intentional completion tie.
+			// Give page zero the latest write time.
 			for name := range tc.files {
 				stamp := time.Unix(10, 0)
 				if name == "queue.0" {
@@ -2169,7 +2216,7 @@ func diskSnapshot(t *testing.T, dir string) map[string]string {
 	return files
 }
 
-func drainCompatibilityQueue(t *testing.T, q *Queue[int]) ([]int, error) {
+func drainCompatibilityQueue(t *testing.T, q initializationReceiver) ([]int, error) {
 	t.Helper()
 	type result struct {
 		values []int

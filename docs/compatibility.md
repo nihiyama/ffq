@@ -61,11 +61,11 @@ The sequence is not persisted. After successful initialization, sequence, progre
 
 ## States the Existing Format Cannot Disambiguate
 
-Recovery uses page contents, item counts, the circular index, and file modification times. The existing files contain no persisted generation number.
+Recovery resumes at the position following the saved circular index. When this position matches the write head, recovery returns zero pending items regardless of the index file's modification time. For example, after wraparound with 2,048 items per page, 50 items in `queue.0` and all other pages full, index 49 means zero pending items and index 48 means one.
 
-For example, a fully completed cycle and a later cycle containing identical pending values can have the same data bytes and index. If their modification times also coincide, the histories cannot be distinguished. Rapid writes followed by shutdown can produce matching timestamps during normal operation, even when no items remain pending. An identifiable partial page can resolve some equal-timestamp cases, but this is not guaranteed for every history involving partial pages.
+The file format stores no cycle number. After progress has been saved, exactly one full rotation of unacknowledged items can produce the same circular index as a drained queue. Recovery treats those items as complete. Call `UpdateIndex()` for completed work in order and keep unacknowledged items below one full rotation.
 
-If the available information cannot uniquely determine the correct pending range, initialization returns an error and preserves the files. It does not silently return an empty queue or choose a history that could lose or replay messages. Keeping the storage format unchanged therefore means more initialization states can be rejected than with the previous implementation.
+With a saved index and no partially filled page, recovery compares the modification times of nonempty data pages to identify the latest writer page. A tie for the newest page causes an initialization error.
 
 Recovery does not guarantee correct handling of arbitrary timestamp reversal or modification, every corruption that turns an index into another valid in-range value, configuration changes, or every possible existing state. Do not automatically delete files or change settings to work around an initialization error.
 
